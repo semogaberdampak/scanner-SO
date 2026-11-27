@@ -160,8 +160,15 @@ dilakukan hanya di Supabase.
 - `master` → GAS membaca `v_pos_catalog` (`code`, `name`, `price`, `isbn`), 1.000 baris per permintaan,
 lalu menyimpannya di CacheService (JSON → gzip → base64, potongan 90 KB). Satu muat penuh ±2,5 MB
 untuk 29.400 produk aktif; muat berikutnya dilayani dari cache.
-- `simpan` → nama dan harga diambil per kode langsung dari `products` (cache 10 menit), bukan dari HP.
-Produk nonaktif (`is_active = false`) ditolak dengan pesan jelas.
+- `master_versi` → cek versi murah (±200 byte): jumlah produk aktif + `updated_at` terakhir di view.
+GAS memakai versi ini untuk memutuskan cache daftar masih sah atau tidak, jadi perubahan harga dari
+aplikasi lain langsung terpakai tanpa menunggu `MASTER_CACHE_MENIT`. Versi juga dikirim di jawaban
+`master` (`versi`) supaya HP bisa membandingkan cache-nya sendiri.
+- `simpan` → nama dan harga diambil per kode langsung dari `products` (cache 10 menit, kuncinya ikut
+versi master sehingga harga baru tidak tertahan), bukan dari HP. Harga pada baris aktif di sheet ikut
+diperbarui ke harga master terbaru; baris `REKONSILIASI` tetap tidak diubah (jejak audit).
+Jawaban `simpan` memuat `produk_id` dan `harga` yang dipakai, dan aplikasi menyegarkan harga di layar
+dengan nilai itu. Produk nonaktif (`is_active = false`) ditolak dengan pesan jelas.
 - `tambah_produk` → INSERT ke `products` (`code`, `name`, `price`, `is_active = true`); `attributes`
 dibiarkan `'[]'` sehingga tidak menimpa data dua aplikasi lain. Kode yang sudah ada tidak diduplikasi;
 balapan antar perangkat ditangani unique `products_code_key`.
@@ -190,6 +197,9 @@ tapi hasilnya tidak memengaruhi aplikasi. Tidak menulis ke sheet maupun ke tabel
 dan PIN Admin, lalu tekan tombol 1–4. Tombol 2 mengosongkan cache dulu supaya waktu muat penuh terukur.
 - Setelah deploy, lakukan satu `simpan` dan satu `tambah_produk` dari HP, lalu pastikan baris masuk ke
 tab sheet cabang dan produk baru muncul di `products`.
+- Uji harga basi: ubah `price` satu produk di Supabase (atau lewat aplikasi lain), lalu buka aplikasi di
+HP yang masih memegang cache. Status harus berpindah ke `· server HH:MM` (bukan `· versi cocok`) dan
+kartu produk menampilkan harga baru; `diagnostik_master` menampilkan `versi.nilai` yang berlaku.
 
 Catatan:
 
@@ -207,8 +217,11 @@ IndexedDB HP: database `scanstock`, satu record `daftar` berisi `{ waktu, jumlah
 
 - Saat halaman dibuka / login, aplikasi langsung memakai isi cache HP; status menjadi
 `✅ Database Siap (N Produk Loaded) · cache HP HH:MM`.
-- Kalau umur cache masih di bawah `MASTER_LOKAL_MENIT` (240 menit, di `index.html`), server **tidak
-dipanggil sama sekali** — ini yang menghemat kuota dan membuat pembukaan berikutnya instan.
+- Kalau umur cache masih di bawah `MASTER_LOKAL_MENIT` (240 menit, di `index.html`) **dan** versinya
+sama dengan server (`master_versi`), daftar tidak diunduh ulang — cukup satu panggilan ±200 byte.
+Status menjadi `… · cache HP HH:MM · versi cocok`. Kalau versinya berbeda, daftar tetap diunduh ulang
+walau umurnya masih muda, sehingga harga di HP tidak bisa tertinggal dari Supabase.
+- Cache HP lama yang belum menyimpan versi diunduh ulang sekali setelah pembaruan ini.
 - Kalau cache sudah lebih tua, atau pengguna menarik layar untuk refresh (`masterPaksa`), data HP tetap
 ditampilkan lebih dulu lalu versi terbaru diminta di latar belakang; status berubah jadi `· server HH:MM`.
 - Jaringan gagal: data HP tetap dipakai, status diberi akhiran `· gagal memperbarui: …`, sehingga scan,
@@ -219,9 +232,9 @@ pencarian, dan tampilan produk tetap jalan tanpa internet (hanya simpan yang but
 - Mode privat / kuota penuh: penulisan cache gagal diam-diam dan aplikasi kembali ke perilaku lama, tanpa
 pesan error ke kasir.
 
-Catatan: 240 menit sengaja disamakan dengan `MASTER_CACHE_MENIT` di Apps Script. Kecilkan angka itu bila
-perubahan harga harus lebih cepat terlihat, besarkan bila kuota lebih penting. Harga yang dicatat saat
-`simpan` tetap dibaca ulang di server, bukan dari cache HP.
+Catatan: 240 menit sengaja disamakan dengan `MASTER_CACHE_MENIT` di Apps Script. Angka itu kini hanya
+batas pemakaian cache tanpa bertanya ke server; perubahan harga tetap terdeteksi lewat `master_versi`.
+Harga yang dicatat saat `simpan` dibaca ulang di server, bukan dari cache HP.
 
 `index.html` dan `public/index.html` adalah salinan identik — ubah keduanya bersamaan.
 

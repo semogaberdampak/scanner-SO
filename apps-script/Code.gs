@@ -199,6 +199,7 @@ function doPost(e) {
     switch (body.action) {
       case 'login':  return json_(login_(body));
       case 'master': return json_(master_(efektif_(requireSession_(body), body)));
+      case 'master_versi': return json_(versiMaster_(requireSession_(body)));
       case 'simpan': return json_(simpan_(efektif_(requireSession_(body), body), body));
       case 'rekap':  return json_(rekap_(efektif_(requireSession_(body), body), body));
       case 'notif':  return json_(notif_(efektif_(requireSession_(body), body)));
@@ -304,6 +305,7 @@ var SB_BARIS = 1000;                  // batas baris per permintaan PostgREST
 var SB_PRODUK_CACHE_DETIK = 600;      // cache harga per produk saat simpan (10 menit)
 var MASTER_CACHE_MENIT_DEFAULT = 240; // umur daftar master di cache kalau Script Property kosong
 var MASTER_CACHE_BAGIAN = 90000;      // ukuran tiap potongan cache (batas CacheService 100 KB/kunci)
+var MASTER_VERSI_CACHE_DETIK = 30;    // umur cek versi master (jumlah produk aktif + updated_at terakhir)
 
 function sbKonfig_() {
   var props = PropertiesService.getScriptProperties();
@@ -379,6 +381,30 @@ function masterCacheDetik_() {
   return Math.round(menit * 60);
 }
 
+// Versi master = jumlah produk aktif + updated_at terakhir di view (±200 byte). Dicek murah tiap
+// kali daftar master dipakai; kalau versi berubah, cache lama tidak dipakai lagi.
+function masterVersi_() {
+  var cache = CacheService.getScriptCache();
+  var hit = null;
+  try { hit = JSON.parse(cache.get('mst|versi') || 'null'); } catch (e) {}
+  if (hit && hit.v) return hit;
+
+  var hasil = sbMinta_('/v_pos_catalog?select=updated_at&order=updated_at.desc&limit=1',
+                       { headers: { Prefer: 'count=exact' } });
+  if (hasil.getResponseCode() < 200 || hasil.getResponseCode() >= 300) throw sbGalat_(hasil, 'cek versi master');
+  var baris = [];
+  try { baris = JSON.parse(hasil.getContentText()) || []; } catch (e) {}
+  var ubah = (baris[0] && baris[0].updated_at) ? String(baris[0].updated_at) : '';
+  var kepala = hasil.getHeaders() || {};
+  var rentang = String(kepala['Content-Range'] || kepala['content-range'] || '');
+  var cocok = /\/(\d+)\s*$/.exec(rentang);
+  var jumlah = cocok ? Number(cocok[1]) : -1;
+
+  var out = { v: jumlah + '|' + ubah, baris: jumlah, ubah: ubah };
+  try { cache.put('mst|versi', JSON.stringify(out), MASTER_VERSI_CACHE_DETIK); } catch (e) {}
+  return out;
+}
+
 // Cache daftar master: JSON → gzip → base64 → potongan 90 KB. Satu muat 29.400 produk
 // ±2,5 MB, jadi tanpa gzip butuh ±30 kunci cache; dengan gzip cukup ±6.
 function masterCacheBaca_() {
@@ -397,11 +423,11 @@ function masterCacheBaca_() {
   try {
     var teks = Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(gabung), 'application/octet-stream')).getDataAsString();
     var data = JSON.parse(teks);
-    return (data && data.length) ? data : null;
+    return (data && data.length) ? { data: data, meta: meta } : null;
   } catch (e) { return null; }
 }
 
-function masterCacheSimpan_(data) {
+function masterCacheSimpan_(data, versi) {
   if (!data || !data.length) return;
   try {
     var gz = Utilities.gzip(Utilities.newBlob(JSON.stringify(data), 'application/json', 'master.json'));
@@ -410,14 +436,23 @@ function masterCacheSimpan_(data) {
     if (n > 90) return;                    // terlalu besar: jangan penuhi cache, HP ambil langsung
     var isi = {};
     for (var i = 0; i < n; i++) isi['mst|' + i] = b64.substr(i * MASTER_CACHE_BAGIAN, MASTER_CACHE_BAGIAN);
-    isi['mst|meta'] = JSON.stringify({ n: n, t: new Date().getTime(), baris: data.length });
+    isi['mst|meta'] = JSON.stringify({ n: n, t: new Date().getTime(), baris: data.length, v: versi || '' });
     CacheService.getScriptCache().putAll(isi, masterCacheDetik_());
   } catch (e) {}
 }
 
 function masterDariSupabase_() {
+  // Versi master diperiksa lebih dulu: cache HANYA dipakai kalau isinya masih sama dengan Supabase
+  // (jumlah baris + updated_at terakhir). Jadi harga yang diubah aplikasi lain langsung terpakai,
+  // tidak menunggu 240 menit. Kalau cek versi gagal (jaringan/Supabase), cache tetap dipakai
+  // seperti perilaku lama supaya input tetap jalan.
+  var versi = '';
+  try { versi = masterVersi_().v || ''; } catch (e) { versi = ''; }
+
   var tersimpan = masterCacheBaca_();
-  if (tersimpan) return { ok: true, data: tersimpan, sumber: 'cache' };
+  if (tersimpan && (!versi || String(tersimpan.meta.v || '') === versi))
+    return { ok: true, data: tersimpan.data, sumber: 'cache', versi: tersimpan.meta.v || versi };
+  if (tersimpan) masterCacheHapus_();    // isi cache sudah tidak berlaku: buang, jangan biarkan memakan kuota
 
   var data = [];
   var offset = 0;
@@ -431,12 +466,19 @@ function masterDariSupabase_() {
     if (bagian.length < SB_BARIS) break;
     offset += SB_BARIS;
   }
-  masterCacheSimpan_(data);
-  return { ok: true, data: data, sumber: 'supabase' };
+  masterCacheSimpan_(data, versi);
+  return { ok: true, data: data, sumber: 'supabase', versi: versi };
 }
 
 function master_(user) {
   return masterDariSupabase_();
+}
+
+// Cek versi murah (±200 byte): dipakai HP sebelum memakai cache-nya sendiri, supaya dua perangkat
+// tidak lagi menampilkan harga berbeda untuk produk yang sama.
+function versiMaster_(user) {
+  var v = masterVersi_();
+  return { ok: true, versi: v.v, baris: v.baris, ubah: v.ubah };
 }
 
 // Cari satu produk per kode: cocok persis dulu, baru tanpa beda huruf besar/kecil.
@@ -459,7 +501,11 @@ function masterProduk_(kode) {
   var kodeStr = String(kode == null ? '' : kode).trim().toUpperCase();
   if (!kodeStr) return null;
   var cache = CacheService.getScriptCache();
-  var kunci = 'mp|' + kodeStr;
+  // Kunci cache ikut versi master: begitu ada harga/nama yang berubah di Supabase, cache per kode
+  // otomatis tidak terpakai lagi (dulu 10 menit penuh masih memakai harga lama).
+  var versi = '';
+  try { versi = masterVersi_().v || ''; } catch (e) {}
+  var kunci = 'mp|' + versi + '|' + kodeStr;
   var raw = cache.get(kunci);
   if (raw === 'null') return null;
   if (raw) { try { return JSON.parse(raw); } catch (e) {} }
@@ -517,6 +563,7 @@ function masterCacheHapus_() {
     cache.removeAll(kunci);
   }
   cache.remove('mst|meta');
+  cache.remove('mst|versi');   // cek versi berikutnya benar-benar menanyakan Supabase
 }
 
 // Peran di dalam JWT kunci Supabase (service_role / anon), tanpa membocorkan kuncinya.
@@ -547,6 +594,14 @@ function diagnostikMaster_(sesi, b) {
     kunci_peran: kunci ? (sbPeranKunci_(kunci) || '(tidak terbaca)') : '',
     kunci_panjang: kunci.length
   };
+
+  // Versi master yang sedang berlaku (dipakai GAS dan HP untuk memutuskan cache masih sah).
+  try {
+    var v = masterVersi_();
+    out.versi = { nilai: v.v, baris: v.baris, ubah: v.ubah };
+  } catch (e) {
+    out.versi = { galat: String(e && e.message ? e.message : e) };
+  }
 
   var meta = null;
   try { meta = JSON.parse(CacheService.getScriptCache().get('mst|meta') || 'null'); } catch (e) {}
@@ -609,7 +664,7 @@ function diagnostikMaster_(sesi, b) {
     try {
       var muat = masterDariSupabase_();
       var data = muat.data || [];
-      out.muat = { sumber: muat.sumber, baris: data.length, ms: new Date().getTime() - t3,
+      out.muat = { sumber: muat.sumber, versi: muat.versi, baris: data.length, ms: new Date().getTime() - t3,
                    ukuran_kb: Math.round(JSON.stringify(data).length / 1024),
                    contoh: data.slice(0, 2) };
     } catch (e) {
@@ -730,6 +785,7 @@ function simpan_(user, b) {
       total = (Number(cur[kolom - 1]) || 0) + qty;
       cur[kolom - 1] = total;
       cur[kolom] = now;
+      cur[2] = m.harga;                 // harga selalu mengikuti master terbaru, bukan harga saat baris dibuat
       if (kategori) cur[COL_KAT - 1] = kategori;
       sheet.getRange(row, 1, 1, COL_KAT).setValues([cur]);
       sheet.getRange(row, kolom + 1).setNumberFormat(FORMAT_WAKTU);
@@ -750,7 +806,8 @@ function simpan_(user, b) {
 
     hapusRekon_(user.cabang, kode);   // nilai berubah: pengajuan rekonsiliasi lama tidak berlaku lagi
     hapusCache_(user.cabang);
-    return { ok: true, total: total, sheet: user.cabang, message: 'Tersimpan di sheet ' + user.cabang + ' (' + user.role + ')' };
+    return { ok: true, total: total, sheet: user.cabang, produk_id: kode, harga: m.harga,
+             message: 'Tersimpan di sheet ' + user.cabang + ' (' + user.role + ')' };
   } finally {
     lock.releaseLock();
   }

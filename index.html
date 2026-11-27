@@ -2223,6 +2223,8 @@
   let masterData = [];         // baris master yang sedang dipakai (disalin ke cache HP)
   let masterWaktu = 0;         // kapan data yang dipakai diambil dari server (ms)
   let masterAsal = '';         // 'hp' = dari cache HP, 'server' = baru diunduh
+  let masterVersi = '';        // versi master dari server: '<jumlah produk>|<updated_at terakhir>'
+  let versiTerverifikasi = false;   // true = cache HP sudah dicocokkan dengan versi server
   let currentUser = null;
   let activeItem = null;
   let session = null; // { token, user }
@@ -2704,13 +2706,13 @@
   }
 
   // Disimpan apa adanya sebagai satu record; ±4 MB dan hanya ditulis saat master berubah.
-  async function idbSimpanMaster(data, waktu) {
+  async function idbSimpanMaster(data, waktu, versi) {
     if (!data || !data.length) return false;
     try {
       const db = await idbBuka();
       await new Promise((resolve, reject) => {
         const tx = db.transaction(IDB_STORE, 'readwrite');
-        tx.objectStore(IDB_STORE).put({ id: IDB_KUNCI, waktu: waktu || Date.now(), jumlah: data.length, data: data });
+        tx.objectStore(IDB_STORE).put({ id: IDB_KUNCI, waktu: waktu || Date.now(), jumlah: data.length, versi: versi || '', data: data });
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error);
@@ -2727,7 +2729,7 @@
   }
 
   // Susun ulang peta pencarian dari satu daftar master (dipakai cache HP maupun jawaban server).
-  function terapkanMaster(data, asal, waktu) {
+  function terapkanMaster(data, asal, waktu, versi) {
     productLookupMap = {};
     productList = [];
     data.forEach(item => {
@@ -2744,6 +2746,8 @@
     masterData = data;
     masterAsal = asal || 'server';
     masterWaktu = waktu || Date.now();
+    masterVersi = versi || '';
+    versiTerverifikasi = false;
   }
 
   function tampilStatusMaster() {
@@ -2751,7 +2755,8 @@
     const indicator = document.getElementById('statusIndicator');
     if (status) {
       status.innerText = '✅ Database Siap (' + masterData.length + ' Produk Loaded) · ' +
-        (masterAsal === 'hp' ? 'cache HP ' : 'server ') + jamMaster(masterWaktu);
+        (masterAsal === 'hp' ? 'cache HP ' : 'server ') + jamMaster(masterWaktu) +
+        (versiTerverifikasi ? ' · versi cocok' : '');
     }
     if (indicator) indicator.className = 'status-indicator ready';
   }
@@ -2773,6 +2778,20 @@
     }
   }
 
+  // Cek versi master di server (±200 byte) sebelum memakai cache HP. Ini yang membuat dua HP
+  // tidak lagi menampilkan harga berbeda: cache HP hanya dipakai kalau isinya sama dengan Supabase.
+  // Saat offline / server bermasalah, cache HP yang masih baru tetap dipakai (aplikasi tetap jalan).
+  async function versiMasterCocok() {
+    if (!masterVersi) return false;          // cache lama belum menyimpan versi: unduh sekali lagi
+    try {
+      const res = await api('master_versi');
+      return !!res.versi && res.versi === masterVersi;
+    } catch (err) {
+      if (handleAuthError(err)) return true; // sesi habis: biar alur login yang menangani
+      return true;                           // offline: cache HP masih dipakai
+    }
+  }
+
   async function fetchMasterData() {
     const status = document.getElementById('dbStatus');
     const indicator = document.getElementById('statusIndicator');
@@ -2784,7 +2803,7 @@
       if (status) status.innerText = "Memuat dari HP...";
       const lokal = await idbBacaMaster();
       if (lokal && Array.isArray(lokal.data) && lokal.data.length) {
-        terapkanMaster(lokal.data, 'hp', lokal.waktu);
+        terapkanMaster(lokal.data, 'hp', lokal.waktu, lokal.versi);
         tampilStatusMaster();
         const umurMenit = (Date.now() - Number(lokal.waktu || 0)) / 60000;
         lokalSegar = umurMenit >= 0 && umurMenit < MASTER_LOKAL_MENIT;
@@ -2793,8 +2812,15 @@
       }
     }
 
-    // 2) Cache HP masih baru: cukup dipakai, jangan unduh ulang (hemat kuota).
-    if (lokalSegar && !masterPaksa) return;
+    // 2) Cache HP masih baru DAN versinya sama dengan Supabase: cukup dipakai, jangan unduh ulang
+    //    (hemat kuota). Kalau versinya berbeda, daftar diunduh ulang walau umurnya masih muda.
+    if (lokalSegar && !masterPaksa) {
+      if (await versiMasterCocok()) {
+        versiTerverifikasi = true;
+        tampilStatusMaster();
+        return;
+      }
+    }
     masterPaksa = false;
 
     // 3) Versi terbaru dari server: memperbarui layar sekaligus cache HP.
@@ -2805,9 +2831,9 @@
         if (status) status.innerText = status.innerText + ' · server mengirim daftar kosong';
         return;
       }
-      terapkanMaster(res.data, 'server', Date.now());
+      terapkanMaster(res.data, 'server', Date.now(), res.versi);
       tampilStatusMaster();
-      idbSimpanMaster(masterData, masterWaktu);   // untuk pembukaan berikutnya
+      idbSimpanMaster(masterData, masterWaktu, masterVersi);   // untuk pembukaan berikutnya
     } catch (err) {
       if (handleAuthError(err)) return;
       if (productList.length) {   // sudah ada data di HP: tetap bisa dipakai
@@ -2997,6 +3023,14 @@
     resumeScanner();
   }
 
+  // Server selalu memakai harga master terbaru; harga itu disalin ke objek master di layar
+  // supaya kartu produk tidak lagi menampilkan harga cache HP yang sudah usang.
+  function sinkronHargaMaster(res) {
+    if (!res || !res.produk_id || typeof res.harga !== 'number') return;
+    const item = productLookupMap[String(res.produk_id).trim().toUpperCase()];
+    if (item && item.harga !== res.harga) item.harga = res.harga;
+  }
+
   async function simpanProdukModal() {
     if (!activeItem) return;
     const item = activeItem;
@@ -3016,6 +3050,7 @@
     const payload = { produk_id: item.produk_id, qty: qtyVal, kategori: produkModalKategori || null };
     try {
       const res = await api('simpan', payload);
+      sinkronHargaMaster(res);
       const detik = ((Date.now() - mulaiSimpan) / 1000).toFixed(1).replace('.', ',');
       tutupProdukModal();
       pollNotif(true);
@@ -3155,8 +3190,9 @@
         productLookupMap[idU] = item;
         productList.push({ idU: idU, item: item });
         masterData.push(item);                                // + cache HP, supaya bertahan setelah aplikasi ditutup
+        masterVersi = '';                                     // versi berubah: pembukaan berikutnya unduh ulang
         tampilStatusMaster();
-        idbSimpanMaster(masterData, masterWaktu);
+        idbSimpanMaster(masterData, masterWaktu, masterVersi);
       }
       tutupTambahProduk();
       document.getElementById('resultCard').style.display = 'none';
@@ -3195,6 +3231,7 @@
       const kategori = inputKategoriTerpilih || sndKategoriTerpilih || null;
       const payload = { produk_id: activeItem.produk_id, qty: qtyVal, kategori: kategori };
       const res = await api('simpan', payload);
+      sinkronHargaMaster(res);
       document.getElementById('inputQty').value = 1;
       // Reset pilihan kategori setelah disimpan
       inputKategoriTerpilih = null;
