@@ -344,6 +344,18 @@ function sbUrlBersih_(nilai) {
   return 'https://' + host;
 }
 
+// Jalankan fungsi ini SEKALI dari editor Apps Script (pilih namanya, tekan Run) setiap kali izin
+// UrlFetchApp berubah. Tujuannya memunculkan layar persetujuan izin
+// script.external_request; tanpa itu Web App menolak semua panggilan Supabase dengan
+// "Anda tidak memiliki izin untuk memanggil UrlFetchApp.fetch". Hanya membaca 1 baris view.
+function ujiIzinSupabase() {
+  var hasil = sbMinta_('/v_pos_catalog?select=code&limit=1');
+  var kode = hasil.getResponseCode();
+  Logger.log('Status Supabase: ' + kode + ' — ' + String(hasil.getContentText()).slice(0, 160));
+  if (kode < 200 || kode >= 300) throw sbGalat_(hasil, 'uji izin Supabase');
+  return kode;
+}
+
 // Satu permintaan ke PostgREST. 429/5xx dicoba ulang; kode lain dikembalikan apa adanya.
 function sbMinta_(jalur, opsi) {
   opsi = opsi || {};

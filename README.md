@@ -194,6 +194,21 @@ dengan/tanpa akhiran `/rest/v1`, dengan/tanpa tanda kutip, alamat dasbor
 `SUPABASE_URL tidak dikenali: "..."` menampilkan nilai yang sedang terpasang, jadi bisa langsung dikoreksi.
 Jangan pakai URL dasbor `https://supabase.com` tanpa bagian `/project/...` dan jangan pakai anon key.
 
+Bila status menulis `Anda tidak memiliki izin untuk memanggil UrlFetchApp.fetch`, penyebabnya izin
+`script.external_request` belum pernah disetujui akun pemilik deploy (aplikasi baru mulai memanggil
+Supabase di fase 3). Perbaikan:
+
+1. Buka editor Apps Script → pilih fungsi `ujiIzinSupabase` → **Run** → **Review permissions** →
+   **Allow**. Fungsi ini hanya membaca satu baris `v_pos_catalog` dan mencatat status HTTP-nya.
+2. **Deploy → Manage deployments → ✏️ → New version → Deploy**; pastikan *Execute as* = **Me**.
+3. Opsional tapi disarankan: tempel isi `apps-script/appsscript.json` ke manifest editor
+   (Project Settings → centang *Show "appsscript.json" manifest file*). Manifest itu menyebut izin
+   secara eksplisit (`spreadsheets` + `script.external_request`), jadi izin baru tidak lagi
+   "terlewat" saat kode berubah.
+
+Izin hanya perlu disetujui sekali per akun pemilik deploy; setelah itu `master`, `master_versi`,
+`simpan`, dan `tambah_produk` bisa memanggil Supabase.
+
 Uji dan pantau:
 
 - Aksi `diagnostik_master` (khusus admin, **hanya baca**) melaporkan URL dan peran kunci
