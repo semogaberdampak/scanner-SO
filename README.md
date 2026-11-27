@@ -148,6 +148,81 @@ Setiap `git push` ke `main` otomatis men-deploy ulang.
   - Input SnD hanya mensyaratkan Kasir sudah input (tanpa menunggu Verifikator).
 - Fitur input stok Kasir tetap bekerja normal baik toggle ON maupun OFF.
 
+## Sumber data Master produk (Supabase)
+
+Sejak fase 1, sheet `Master` **bukan lagi** sumber produk. Master dibaca dari tabel `public.products`
+(Supabase) yang dipakai bersama dua aplikasi lain, lewat view read-only `public.v_pos_catalog`
+(SQL: `supabase/v_pos_catalog.sql`). Perubahan dan penambahan produk dilakukan **hanya di Supabase**;
+sheet `Master` dibekukan sebagai arsip.
+
+- `master` → GAS membaca `v_pos_catalog` (`code`, `name`, `price`, `isbn`), 1.000 baris per permintaan,
+lalu menyimpannya di CacheService (JSON → gzip → base64, potongan 90 KB). Satu muat penuh ±2,5 MB
+untuk 29.400 produk aktif; muat berikutnya dilayani dari cache.
+- `simpan` → nama dan harga diambil per kode langsung dari `products` (cache 10 menit), bukan dari HP.
+Produk nonaktif (`is_active = false`) ditolak dengan pesan jelas.
+- `tambah_produk` → INSERT ke `products` (`code`, `name`, `price`, `is_active = true`); `attributes`
+dibiarkan `'[]'` sehingga tidak menimpa data dua aplikasi lain. Kode yang sudah ada tidak diduplikasi;
+balapan antar perangkat ditangani unique `products_code_key`.
+
+Script Properties tambahan:
+
+| Nama | Isi |
+|---|---|
+| `SUPABASE_URL` | `https://xxxx.supabase.co` (tanpa `/rest/v1`) |
+| `SUPABASE_SERVICE_ROLE_KEY` | service_role key (bukan anon key) |
+| `SUMBER_MASTER` | `supabase` untuk memakai tabel; kosong / `sheet` = kembali ke sheet `Master` |
+| `MASTER_CACHE_MENIT` | opsional 5–360, umur daftar master di cache (bawaan 240) |
+
+Urutan cutover: jalankan `supabase/v_pos_catalog.sql` → isi `SUPABASE_URL` dan
+`SUPABASE_SERVICE_ROLE_KEY` → deploy versi baru (flag masih `sheet`, perilaku belum berubah) →
+uji `master` / `simpan` / `tambah_produk` → baru isi `SUMBER_MASTER = supabase`.
+
+Uji sebelum cutover:
+
+- Deploy `Code.gs` lebih dulu, lalu pakai aksi `diagnostik_master` (khusus admin, **hanya baca**).
+Aksi ini melaporkan sumber yang aktif, URL dan peran kunci (`service_role`), jumlah baris view,
+waktu tanggap, umur cache, dan opsional: hasil cari satu kode serta selisih kode sheet `Master`
+vs katalog. Tidak menulis ke sheet maupun ke tabel.
+- Buka `tools/uji-supabase.html` di browser (file bantu lokal, tidak ikut di-deploy), isi Web app URL
+dan PIN Admin, lalu tekan tombol 1–4. Tombol 2 mengosongkan cache dulu supaya waktu muat penuh terukur.
+- Jalur tulis (`simpan`, `tambah_produk`) diuji dengan mengubah `SUMBER_MASTER` menjadi `supabase`,
+mencoba satu simpan dan satu tambah produk dari HP, lalu mengembalikannya ke `sheet`. Pergantian
+Script Property langsung berlaku tanpa deploy ulang, jadi rollback hanya butuh beberapa detik.
+
+Catatan:
+
+- **Egress** Supabase gratis 5 GB/bulan. Satu muat penuh ±2,5 MB, jadi 20 HP × 1×/hari ≈ 1,5 GB/bulan.
+Naikkan `MASTER_CACHE_MENIT` bila mendekati batas, turunkan bila perubahan harga harus cepat terlihat.
+Umur cache hanya memengaruhi **tampilan**; harga yang dicatat saat simpan selalu dibaca ulang dari tabel.
+- Jangan memilih kolom `attributes` dari `products`: ±24 MB untuk 29.400 produk aktif.
+- Rollback: kosongkan atau isi `sheet` pada `SUMBER_MASTER`. Produk yang sudah masuk Supabase tidak
+otomatis muncul di sheet `Master`; tambahkan manual bila perlu.
+
+## Cache produk di HP (IndexedDB)
+
+Supaya kasir tidak menunggu unduhan ±2,5 MB setiap membuka aplikasi, hasil `master` disimpan di
+IndexedDB HP: database `scanstock`, satu record `daftar` berisi `{ waktu, jumlah, data }`.
+
+- Saat halaman dibuka / login, aplikasi langsung memakai isi cache HP; status menjadi
+`✅ Database Siap (N Produk Loaded) · cache HP HH:MM`.
+- Kalau umur cache masih di bawah `MASTER_LOKAL_MENIT` (240 menit, di `index.html`), server **tidak
+dipanggil sama sekali** — ini yang menghemat kuota dan membuat pembukaan berikutnya instan.
+- Kalau cache sudah lebih tua, atau pengguna menarik layar untuk refresh (`masterPaksa`), data HP tetap
+ditampilkan lebih dulu lalu versi terbaru diminta di latar belakang; status berubah jadi `· server HH:MM`.
+- Jaringan gagal: data HP tetap dipakai, status diberi akhiran `· gagal memperbarui: …`, sehingga scan,
+pencarian, dan tampilan produk tetap jalan tanpa internet (hanya simpan yang butuh koneksi).
+- Jawaban server yang kosong tidak menghapus data yang ada (hanya ditandai `· server mengirim daftar kosong`).
+- Produk baru hasil `tambah_produk` langsung ikut ditulis ke cache HP, jadi tetap ada setelah aplikasi ditutup.
+- Logout tidak menghapus cache (isinya katalog yang sama untuk semua cabang), jadi login berikutnya tetap instan.
+- Mode privat / kuota penuh: penulisan cache gagal diam-diam dan aplikasi kembali ke perilaku lama, tanpa
+pesan error ke kasir.
+
+Catatan: 240 menit sengaja disamakan dengan `MASTER_CACHE_MENIT` di Apps Script. Kecilkan angka itu bila
+perubahan harga harus lebih cepat terlihat, besarkan bila kuota lebih penting. Harga yang dicatat saat
+`simpan` tetap dibaca ulang di server, bukan dari cache HP.
+
+`index.html` dan `public/index.html` adalah salinan identik — ubah keduanya bersamaan.
+
 ## Tambah produk manual (produk tidak ada di database)
 
 - Jika scan atau pencarian ketik tidak menemukan produk, langsung muncul **pop-up "Produk Tidak Ditemukan"** di tengah
@@ -165,6 +240,9 @@ Setiap `git push` ke `main` otomatis men-deploy ulang.
   kategori itu ikut tercatat di sheet cabang saat jumlah disimpan.
 - Hanya Kasir dan Verifikator (admin lewat peran uji), mengikuti jadwal input cabang. Perlu internet (tidak masuk antrean offline).
   Baris yang ditambah admin tercatat `admin / tes_input` di kolom `ditambah_oleh`, sehingga mudah disaring dan dihapus.
+- Saat `SUMBER_MASTER = supabase`, produk baru masuk ke tabel `products` (bukan sheet `Master`), harga
+  **wajib ≥ 1 Rupiah** (constraint `products_active_price_chk`), dan kategori tetap hanya dicatat di
+  kolom `kategori` sheet cabang.
 
 ## Modal input produk
 

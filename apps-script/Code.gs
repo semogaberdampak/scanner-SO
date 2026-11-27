@@ -78,7 +78,7 @@ function siapkanSheet_(ss, nama) {
 
 // Data produk dari sheet Master (kode, nama, harga), di-cache singkat per produk.
 // Tanpa cache, setiap simpan melakukan TextFinder seluruh kolom A + getValues ke sheet Master.
-function masterProduk_(kode) {
+function masterProdukSheet_(kode) {
   var kodeStr = String(kode);
   var cache = CacheService.getScriptCache();
   var kunci = 'mp|' + kodeStr;
@@ -231,6 +231,7 @@ function doPost(e) {
       case 'snd_centang_get':   return json_(sndCentangGet_(efektif_(requireSession_(body), body)));
       case 'snd_centang_set':   return json_(sndCentangSet_(efektif_(requireSession_(body), body), body));
       case 'snd_centang_reset': return json_(sndCentangReset_(efektif_(requireSession_(body), body)));
+      case 'diagnostik_master': return json_(diagnostikMaster_(requireSession_(body), body));
 
       default:       return json_({ ok: false, error: 'Aksi tidak dikenal.' });
     }
@@ -305,8 +306,389 @@ function requireSession_(b) {
   return user;
 }
 
-// ===== DATA =====
+// ===== SUMBER MASTER PRODUK: SUPABASE (fase 1) =====
+// Master dibaca dari tabel public.products lewat REST Supabase, memakai view read-only
+// v_pos_catalog (code, name, price, isbn). Sengaja TIDAK pernah memilih kolom attributes:
+// kolom itu berisi ±24 MB untuk 29.400 produk aktif (rata-rata 853 byte/produk).
+//
+// Script Properties yang dipakai:
+//   SUPABASE_URL               = https://xxxx.supabase.co   (tanpa /rest/v1)
+//   SUPABASE_SERVICE_ROLE_KEY  = service_role key           (jangan pakai anon key)
+//   SUMBER_MASTER              = 'supabase' untuk memakai tabel; kosong/'sheet' = kembali ke sheet Master
+//   MASTER_CACHE_MENIT         = opsional, umur daftar master di cache (5-360, default 240)
+var SUMBER_MASTER = 'SUMBER_MASTER';
+var SB_URL_PROP = 'SUPABASE_URL';
+var SB_KEY_PROP = 'SUPABASE_SERVICE_ROLE_KEY';
+var SB_BARIS = 1000;                  // batas baris per permintaan PostgREST
+var SB_PRODUK_CACHE_DETIK = 600;      // cache harga per produk saat simpan (10 menit)
+var MASTER_CACHE_MENIT_DEFAULT = 240; // umur daftar master di cache kalau Script Property kosong
+var MASTER_CACHE_BAGIAN = 90000;      // ukuran tiap potongan cache (batas CacheService 100 KB/kunci)
+
+// 'sheet' = perilaku lama, 'supabase' = tabel products. Default 'sheet' supaya deploy tidak
+// mengubah apa pun sebelum Script Property SUMBER_MASTER diisi.
+function sumberMaster_() {
+  var p = String(PropertiesService.getScriptProperties().getProperty(SUMBER_MASTER) || '').trim().toLowerCase();
+  return p === 'supabase' ? 'supabase' : 'sheet';
+}
+
+function sbKonfig_() {
+  var props = PropertiesService.getScriptProperties();
+  var url = String(props.getProperty(SB_URL_PROP) || '').trim();
+  url = url.replace(/\/+$/, '').replace(/\/rest\/v1$/, '').replace(/\/+$/, '');
+  var kunci = String(props.getProperty(SB_KEY_PROP) || props.getProperty('SUPABASE_SERVICE_KEY') || '').trim();
+  if (!url) throw new Error('SUPABASE_URL belum diisi di Script Properties.');
+  if (!kunci) throw new Error('SUPABASE_SERVICE_ROLE_KEY belum diisi di Script Properties.');
+  if (!/^https:\/\/[^\/]+$/.test(url)) throw new Error('SUPABASE_URL harus berbentuk https://xxxx.supabase.co (tanpa /rest/v1).');
+  return { dasar: url + '/rest/v1', kunci: kunci };
+}
+
+// Satu permintaan ke PostgREST. 429/5xx dicoba ulang; kode lain dikembalikan apa adanya.
+function sbMinta_(jalur, opsi) {
+  opsi = opsi || {};
+  var cfg = sbKonfig_();
+  var params = {
+    method: opsi.method || 'get',
+    muteHttpExceptions: true,
+    headers: {
+      apikey: cfg.kunci,
+      Authorization: 'Bearer ' + cfg.kunci,
+      Accept: 'application/json'
+    }
+  };
+  if (opsi.headers) {
+    Object.keys(opsi.headers).forEach(function (h) { params.headers[h] = opsi.headers[h]; });
+  }
+  if (opsi.body !== undefined) {
+    params.contentType = 'application/json';
+    params.payload = JSON.stringify(opsi.body);
+  }
+  var hasil = null;
+  for (var coba = 0; coba < 3; coba++) {
+    hasil = UrlFetchApp.fetch(cfg.dasar + jalur, params);
+    var kode = hasil.getResponseCode();
+    if (kode !== 429 && kode < 500) break;
+    Utilities.sleep(400 * (coba + 1));
+  }
+  return hasil;
+}
+
+function sbGalat_(hasil, konteks) {
+  var pesan = hasil.getContentText();
+  try {
+    var j = JSON.parse(pesan);
+    if (j && j.message) pesan = j.message + (j.details ? ' (' + j.details + ')' : '');
+  } catch (e) {}
+  return new Error('Supabase ' + konteks + ' gagal (' + hasil.getResponseCode() + '): ' + String(pesan).slice(0, 200));
+}
+
+// Ambil JSON; lempar error yang bisa dibaca kalau status bukan 2xx.
+function sbAmbil_(jalur, konteks) {
+  var hasil = sbMinta_(jalur);
+  if (hasil.getResponseCode() < 200 || hasil.getResponseCode() >= 300) throw sbGalat_(hasil, konteks);
+  try { return JSON.parse(hasil.getContentText()); }
+  catch (e) { throw new Error('Jawaban Supabase tidak valid: ' + String(hasil.getContentText()).slice(0, 120)); }
+}
+
+// Kontrak data master untuk frontend TIDAK berubah: produk_id, isbn, nama_produk, harga.
+function produkDariBaris_(r) {
+  return {
+    produk_id: String(r.code == null ? '' : r.code).trim(),
+    isbn: String(r.isbn == null ? '' : r.isbn).trim(),
+    nama_produk: String(r.name == null ? '' : r.name),
+    harga: Number(r.price) || 0
+  };
+}
+
+function masterCacheDetik_() {
+  var p = Number(PropertiesService.getScriptProperties().getProperty('MASTER_CACHE_MENIT'));
+  var menit = (isFinite(p) && p >= 5 && p <= 360) ? p : MASTER_CACHE_MENIT_DEFAULT;
+  return Math.round(menit * 60);
+}
+
+// Cache daftar master: JSON → gzip → base64 → potongan 90 KB. Satu muat 29.400 produk
+// ±2,5 MB, jadi tanpa gzip butuh ±30 kunci cache; dengan gzip cukup ±6.
+function masterCacheBaca_() {
+  var cache = CacheService.getScriptCache();
+  var meta = null;
+  try { meta = JSON.parse(cache.get('mst|meta') || 'null'); } catch (e) { return null; }
+  if (!meta || !meta.n) return null;
+  var kunci = [];
+  for (var i = 0; i < meta.n; i++) kunci.push('mst|' + i);
+  var bagian = cache.getAll(kunci);
+  var gabung = '';
+  for (var k = 0; k < kunci.length; k++) {
+    if (!bagian[kunci[k]]) return null;   // satu potongan hilang: anggap cache kosong
+    gabung += bagian[kunci[k]];
+  }
+  try {
+    var teks = Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(gabung), 'application/octet-stream')).getDataAsString();
+    var data = JSON.parse(teks);
+    return (data && data.length) ? data : null;
+  } catch (e) { return null; }
+}
+
+function masterCacheSimpan_(data) {
+  if (!data || !data.length) return;
+  try {
+    var gz = Utilities.gzip(Utilities.newBlob(JSON.stringify(data), 'application/json', 'master.json'));
+    var b64 = Utilities.base64Encode(gz.getBytes());
+    var n = Math.ceil(b64.length / MASTER_CACHE_BAGIAN);
+    if (n > 90) return;                    // terlalu besar: jangan penuhi cache, HP ambil langsung
+    var isi = {};
+    for (var i = 0; i < n; i++) isi['mst|' + i] = b64.substr(i * MASTER_CACHE_BAGIAN, MASTER_CACHE_BAGIAN);
+    isi['mst|meta'] = JSON.stringify({ n: n, t: new Date().getTime(), baris: data.length });
+    CacheService.getScriptCache().putAll(isi, masterCacheDetik_());
+  } catch (e) {}
+}
+
+function masterDariSupabase_() {
+  var tersimpan = masterCacheBaca_();
+  if (tersimpan) return { ok: true, data: tersimpan, sumber: 'cache' };
+
+  var data = [];
+  var offset = 0;
+  for (var putaran = 0; putaran < 60; putaran++) {   // pengaman: maksimal 60.000 produk
+    var bagian = sbAmbil_('/v_pos_catalog?select=code,name,price,isbn&order=code.asc&limit=' +
+                          SB_BARIS + '&offset=' + offset, 'baca katalog');
+    if (!bagian || !bagian.length) break;
+    for (var i = 0; i < bagian.length; i++) {
+      if (bagian[i] && bagian[i].code) data.push(produkDariBaris_(bagian[i]));
+    }
+    if (bagian.length < SB_BARIS) break;
+    offset += SB_BARIS;
+  }
+  masterCacheSimpan_(data);
+  return { ok: true, data: data, sumber: 'supabase' };
+}
+
 function master_(user) {
+  if (sumberMaster_() === 'sheet') return masterSheet_(user);
+  return masterDariSupabase_();
+}
+
+// Cari satu produk per kode: cocok persis dulu, baru tanpa beda huruf besar/kecil.
+// Sengaja TANPA filter is_active agar produk nonaktif dijawab jelas, bukan dianggap produk baru.
+function sbCariProduk_(kode) {
+  var pilih = '/products?select=code,name,price,is_active&limit=2&code=';
+  var cocok = sbAmbil_(pilih + 'eq.' + encodeURIComponent(kode), 'cari produk');
+  if (!cocok || !cocok.length) cocok = sbAmbil_(pilih + 'ilike.' + encodeURIComponent(kode), 'cari produk');
+  if (!cocok || !cocok.length) return null;
+  var r = cocok[0];
+  return {
+    kode: String(r.code).trim(),
+    nama: String(r.name == null ? '' : r.name),
+    harga: Number(r.price) || 0,
+    aktif: r.is_active !== false
+  };
+}
+
+function masterProduk_(kode) {
+  if (sumberMaster_() === 'sheet') return masterProdukSheet_(kode);
+  var kodeStr = String(kode == null ? '' : kode).trim().toUpperCase();
+  if (!kodeStr) return null;
+  var cache = CacheService.getScriptCache();
+  var kunci = 'mp|' + kodeStr;
+  var raw = cache.get(kunci);
+  if (raw === 'null') return null;
+  if (raw) { try { return JSON.parse(raw); } catch (e) {} }
+  var hasil = sbCariProduk_(kodeStr);
+  try { cache.put(kunci, JSON.stringify(hasil), SB_PRODUK_CACHE_DETIK); } catch (e) {}
+  return hasil;
+}
+
+function tambahProdukSupabase_(kode, nama, harga, kategori) {
+  // Constraint products_active_price_chk: produk aktif wajib price > 0
+  if (harga < 1) return { ok: false, error: 'Harga harus lebih dari 0 Rupiah untuk produk aktif.' };
+
+  var ada = sbCariProduk_(kode);
+  if (ada) return tambahSudahAda_(ada, kategori);
+
+  var hasil = sbMinta_('/products', {
+    method: 'post',
+    headers: { Prefer: 'return=representation' },
+    body: { code: kode, name: nama, price: harga, is_active: true }
+  });
+
+  // Kode sudah dipakai (unique products_code_key) — bisa jadi perangkat lain menang balapan
+  var teks = hasil.getContentText();
+  if (hasil.getResponseCode() === 409 || teks.indexOf('23505') >= 0) {
+    var ulang = sbCariProduk_(kode);
+    if (ulang) return tambahSudahAda_(ulang, kategori);
+    return { ok: false, error: 'Kode produk ini baru saja ditambahkan perangkat lain. Scan ulang produk.' };
+  }
+  if (hasil.getResponseCode() < 200 || hasil.getResponseCode() >= 300) throw sbGalat_(hasil, 'tambah produk');
+
+  var baris = [];
+  try { baris = JSON.parse(teks) || []; } catch (e) {}
+  var p = baris[0] || {};
+  return { ok: true, sudah_ada: false, kategori: kategori,
+           produk: { produk_id: kode, isbn: '',
+                     nama_produk: String(p.name || nama), harga: Number(p.price) || harga } };
+}
+
+function tambahSudahAda_(ada, kategori) {
+  return { ok: true, sudah_ada: true, kategori: kategori,
+           produk: { produk_id: ada.kode, isbn: '', nama_produk: ada.nama, harga: ada.harga } };
+}
+
+// ===== DIAGNOSTIK MASTER (uji sebelum cutover) =====
+// Hanya ADMIN dan hanya BACA: tidak menulis ke sheet maupun ke tabel products. Dipakai untuk
+// memastikan view, izin, jumlah baris, dan waktu muat benar sebelum SUMBER_MASTER diisi 'supabase'.
+function masterCacheHapus_() {
+  var cache = CacheService.getScriptCache();
+  var meta = null;
+  try { meta = JSON.parse(cache.get('mst|meta') || 'null'); } catch (e) {}
+  if (meta && meta.n) {
+    var kunci = [];
+    for (var i = 0; i < meta.n; i++) kunci.push('mst|' + i);
+    cache.removeAll(kunci);
+  }
+  cache.remove('mst|meta');
+}
+
+// Peran di dalam JWT kunci Supabase (service_role / anon), tanpa membocorkan kuncinya.
+function sbPeranKunci_(kunci) {
+  var bagian = String(kunci || '').split('.');
+  if (bagian.length < 2) return '';
+  try {
+    var b64 = bagian[1].replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    var isi = JSON.parse(Utilities.newBlob(Utilities.base64Decode(b64)).getDataAsString());
+    return String((isi && isi.role) || '');
+  } catch (e) { return ''; }
+}
+
+function diagnostikMaster_(sesi, b) {
+  if (sesi.role !== 'ADMIN') return { ok: false, error: 'Diagnostik hanya untuk admin.' };
+  b = b || {};
+  var props = PropertiesService.getScriptProperties();
+  var mentah = String(props.getProperty(SUMBER_MASTER) || '');
+  var kunci = String(props.getProperty(SB_KEY_PROP) || props.getProperty('SUPABASE_SERVICE_KEY') || '');
+  var url = String(props.getProperty(SB_URL_PROP) || '').trim().replace(/\/+$/, '').replace(/\/rest\/v1$/, '').replace(/\/+$/, '');
+
+  var out = {
+    ok: true,
+    sumber: sumberMaster_(),
+    sumber_mentah: mentah,
+    cache_menit: Math.round(masterCacheDetik_() / 60),
+    url: url || '(belum diisi)',
+    kunci_ada: !!kunci,
+    kunci_peran: kunci ? (sbPeranKunci_(kunci) || '(tidak terbaca)') : '',
+    kunci_panjang: kunci.length
+  };
+
+  var meta = null;
+  try { meta = JSON.parse(CacheService.getScriptCache().get('mst|meta') || 'null'); } catch (e) {}
+  out.cache = meta ? { baris: Number(meta.baris) || 0, potongan: Number(meta.n) || 0,
+                       umur_menit: Math.round((new Date().getTime() - Number(meta.t || 0)) / 60000) }
+                   : { baris: 0, potongan: 0, umur_menit: null };
+
+  // View katalog: satu baris + jumlah total, tanpa menarik 29 ribu baris.
+  try {
+    var t0 = new Date().getTime();
+    var hasil = sbMinta_('/v_pos_catalog?select=code,name,price,isbn&limit=1', {
+      headers: { Prefer: 'count=exact', Range: '0-0' }
+    });
+    var kode = hasil.getResponseCode();
+    out.view = { status: kode, ms: new Date().getTime() - t0 };
+    if (kode >= 200 && kode < 300) {
+      var isi = [];
+      try { isi = JSON.parse(hasil.getContentText()) || []; } catch (e) { isi = []; }
+      out.view.contoh = isi[0] || null;
+      var cr = '';
+      var h = hasil.getHeaders() || {};
+      Object.keys(h).forEach(function (n) { if (String(n).toLowerCase() === 'content-range') cr = String(h[n]); });
+      var total = String(cr).split('/')[1];
+      out.view.jumlah = (total && total !== '*') ? Number(total) : null;
+    } else {
+      out.view.galat = String(hasil.getContentText()).slice(0, 300);
+      out.view.petunjuk = 'Jalankan supabase/v_pos_catalog.sql lebih dulu, lalu pastikan view memakai security_invoker dan boleh dibaca service_role.';
+    }
+  } catch (e) {
+    out.view = { galat: String(e && e.message ? e.message : e) };
+  }
+
+  // Tabel products: cek izin baca kolom yang dipakai simpan dan tambah produk.
+  try {
+    var t1 = new Date().getTime();
+    var p = sbMinta_('/products?select=code,name,price,is_active&limit=1', {});
+    out.products = { status: p.getResponseCode(), ms: new Date().getTime() - t1 };
+    if (p.getResponseCode() >= 300) out.products.galat = String(p.getContentText()).slice(0, 300);
+  } catch (e) {
+    out.products = { galat: String(e && e.message ? e.message : e) };
+  }
+
+  // Cari satu kode persis seperti saat scan (eq dulu, ilike cadangan).
+  if (b.kode) {
+    var kodeUji = String(b.kode).trim().toUpperCase();   // sama seperti masterProduk_ saat scan
+    var t2 = new Date().getTime();
+    try {
+      var ada = sbCariProduk_(kodeUji);
+      out.cari = { kode: kodeUji, ms: new Date().getTime() - t2, ketemu: !!ada, produk: ada };
+    } catch (e) {
+      out.cari = { kode: kodeUji, ms: new Date().getTime() - t2,
+                   galat: String(e && e.message ? e.message : e) };
+    }
+  }
+
+  // Muat penuh daftar master: pakai cache bila ada, paksa=true menghapus cache lebih dulu.
+  if (b.muat) {
+    if (b.paksa) masterCacheHapus_();
+    var t3 = new Date().getTime();
+    try {
+      var muat = masterDariSupabase_();
+      var data = muat.data || [];
+      out.muat = { sumber: muat.sumber, baris: data.length, ms: new Date().getTime() - t3,
+                   ukuran_kb: Math.round(JSON.stringify(data).length / 1024),
+                   contoh: data.slice(0, 2) };
+    } catch (e) {
+      out.muat = { ms: new Date().getTime() - t3, galat: String(e && e.message ? e.message : e) };
+    }
+  }
+
+  // Bandingkan kode sheet Master vs katalog (lambat: membaca seluruh sheet dan view).
+  if (b.banding) {
+    try {
+      var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Master');
+      var rows = sh ? sh.getDataRange().getValues() : [];
+      var kodeSheet = {}, nSheet = 0;
+      for (var i = 1; i < rows.length; i++) {
+        if (!rows[i][0]) continue;
+        kodeSheet[String(rows[i][0]).trim().toUpperCase()] = true;
+        nSheet++;
+      }
+      var kodeSb = {}, nSb = 0, off = 0;
+      for (var putaran = 0; putaran < 60; putaran++) {
+        var bg = sbAmbil_('/v_pos_catalog?select=code&order=code.asc&limit=' + SB_BARIS + '&offset=' + off, 'banding katalog');
+        if (!bg || !bg.length) break;
+        for (var j = 0; j < bg.length; j++) {
+          var c2 = String(bg[j].code == null ? '' : bg[j].code).trim().toUpperCase();
+          if (c2 && !kodeSb[c2]) { kodeSb[c2] = true; nSb++; }
+        }
+        if (bg.length < SB_BARIS) break;
+        off += SB_BARIS;
+      }
+      var hanyaSheet = [], hanyaSb = [];
+      Object.keys(kodeSheet).forEach(function (k) { if (!kodeSb[k]) hanyaSheet.push(k); });
+      Object.keys(kodeSb).forEach(function (k) { if (!kodeSheet[k]) hanyaSb.push(k); });
+      out.banding = {
+        baris_sheet: nSheet,
+        baris_supabase: nSb,
+        hanya_di_sheet: hanyaSheet.length,
+        hanya_di_supabase: hanyaSb.length,
+        contoh_hanya_sheet: hanyaSheet.slice(0, 20),
+        contoh_hanya_supabase: hanyaSb.slice(0, 20)
+      };
+    } catch (e) {
+      out.banding = { galat: String(e && e.message ? e.message : e) };
+    }
+  }
+
+  return out;
+}
+
+// ===== DATA =====
+function masterSheet_(user) {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Master');
   if (!sheet) return { ok: true, data: [] };
 
@@ -368,6 +750,9 @@ function tambahProduk_(user, b) {
     return { ok: false, error: 'Harga harus berupa angka bulat (Rupiah), 0 sampai 1.000.000.000.' };
   if (KATEGORI_VALID.indexOf(kategori) < 0) return { ok: false, error: 'Pilih kategori produk.' };
 
+  // Sumber Supabase tidak butuh kunci: keunikan kode dijaga constraint products_code_key
+  if (sumberMaster_() !== 'sheet') return tambahProdukSupabase_(kode, nama, harga, kategori);
+
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
@@ -408,14 +793,16 @@ function simpan_(user, b) {
   var qty = parseInt(b.qty, 10);
   if (!(qty >= 1 && qty <= 100000)) return { ok: false, error: 'Jumlah tidak valid.' };
 
+  // Nama & harga diambil dari master (bukan dari klien). Dibaca SEBELUM kunci supaya
+  // panggilan jaringan ke Supabase tidak menahan kasir lain yang sedang menyimpan.
+  var m = masterProduk_(b.produk_id);
+  if (!m) return { ok: false, error: 'Produk tidak ditemukan di master produk.' };
+  if (m.aktif === false) return { ok: false, error: 'Produk ini nonaktif di master produk.' };
+
   // Kunci: kasir & verifikator yang menyimpan bersamaan diproses bergantian, tidak saling menimpa
   var lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    // Nama & harga diambil dari sheet Master (bukan dari klien); dibaca sekali lalu di-cache
-    var m = masterProduk_(b.produk_id);
-    if (!m) return { ok: false, error: 'Produk tidak ditemukan di Master.' };
-
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheet = siapkanSheet_(ss, user.cabang);
     var kolom = user.role === 'KASIR' ? COL_KASIR : COL_VERIFIKATOR;

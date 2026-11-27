@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uji sumber Master (Supabase)</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 0; padding: 24px; max-width: 860px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p.ket { margin: 0 0 18px; opacity: .75; }
+  label { display: block; font-weight: 600; margin: 12px 0 4px; }
+  input { width: 100%; padding: 8px; box-sizing: border-box; font: inherit; }
+  .baris { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+  button { padding: 9px 14px; font: inherit; font-weight: 600; cursor: pointer; border: 1px solid #444; border-radius: 6px; background: #eee; color: #111; }
+  button:disabled { opacity: .5; cursor: default; }
+  pre { margin-top: 16px; padding: 12px; background: #111; color: #cfe; overflow: auto; max-height: 60vh; border-radius: 6px; font-size: 12px; }
+  .status { margin-top: 12px; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Uji sumber Master produk</h1>
+<p class="ket">Alat bantu uji (tidak dipakai aplikasi). Hanya memanggil aksi baca <code>diagnostik_master</code> milik backend, jadi tidak mengubah sheet maupun tabel.</p>
+
+<label for="url">Web App URL (berakhiran /exec)</label>
+<input id="url" placeholder="https://script.google.com/macros/s/XXXX/exec" autocomplete="off">
+
+<label for="pin">PIN Admin</label>
+<input id="pin" type="password" autocomplete="off">
+
+<label for="kode">Kode produk untuk uji cari (opsional)</label>
+<input id="kode" placeholder="mis. 1123LB0001" autocomplete="off">
+
+<div class="baris">
+  <button id="btnKonf">1. Tes konfigurasi &amp; view</button>
+  <button id="btnMuat">2. Muat master (paksa, tanpa cache)</button>
+  <button id="btnCari">3. Cari kode di atas</button>
+  <button id="btnBanding">4. Bandingkan dengan sheet Master</button>
+</div>
+
+<div class="status" id="status"></div>
+<pre id="out">Belum ada hasil.</pre>
+
+<script>
+(function () {
+  var token = null;
+  var el = function (id) { return document.getElementById(id); };
+
+  ['url', 'pin', 'kode'].forEach(function (id) {
+    try { var v = localStorage.getItem('ujisb.' + id); if (v) el(id).value = v; } catch (e) {}
+  });
+
+  function simpan() {
+    ['url', 'pin', 'kode'].forEach(function (id) {
+      try { localStorage.setItem('ujisb.' + id, el(id).value); } catch (e) {}
+    });
+  }
+
+  function status(teks) { el('status').textContent = teks || ''; }
+  function tampil(obj) { el('out').textContent = JSON.stringify(obj, null, 2); }
+
+  function panggil(body) {
+    var url = el('url').value.trim();
+    if (!url) throw new Error('Web App URL belum diisi.');
+    // text/plain sengaja dipakai agar tidak memicu preflight CORS (sama seperti aplikasi)
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(body)
+    }).then(function (res) {
+      return res.text().then(function (t) {
+        var j;
+        try { j = JSON.parse(t); } catch (e) {
+          throw new Error('Jawaban bukan JSON (HTTP ' + res.status + '): ' + t.slice(0, 200));
+        }
+        if (j && j.code === 'AUTH') token = null;
+        return j;
+      });
+    });
+  }
+
+  function login() {
+    status('Login admin...');
+    return panggil({ action: 'login', cabang: 'admin', role: 'ADMIN', pin: el('pin').value.trim() })
+      .then(function (j) {
+        if (!j || !j.ok) throw new Error((j && j.error) || 'Login gagal.');
+        token = j.token;
+        status('Login admin OK.');
+        return token;
+      });
+  }
+
+  function denganSesi(kirim) {
+    simpan();
+    status('Menghubungi backend...');
+    var mulai = Date.now();
+    var siap = token ? Promise.resolve(token) : login();
+    return siap.then(function () { return kirim(); }).then(function (j) {
+      if (j && j.code === 'AUTH') return login().then(function () { return kirim(); }).then(hasil);
+      return hasil(j);
+    }).catch(function (e) {
+      status('Gagal: ' + e.message);
+      tampil({ ok: false, error: String(e.message || e) });
+    });
+
+    function hasil(j) {
+      status('Selesai dalam ' + ((Date.now() - mulai) / 1000).toFixed(1) + ' detik.');
+      tampil(j);
+    }
+  }
+
+  function tombol(id, label, bangun) {
+    el(id).addEventListener('click', function () {
+      var b = el(id);
+      b.disabled = true;
+      status('Memproses: ' + label);
+      denganSesi(function () {
+        var isi = Object.assign({ action: 'diagnostik_master', token: token }, bangun());
+        return panggil(isi);
+      }).then(function () { b.disabled = false; });
+    });
+  }
+
+  tombol('btnKonf', 'konfigurasi', function () { return {}; });
+  tombol('btnMuat', 'muat master', function () { return { muat: true, paksa: true }; });
+  tombol('btnCari', 'cari kode', function () {
+    var kode = el('kode').value.trim();
+    if (!kode) throw new Error('Isi kode produk dulu.');
+    return { kode: kode };
+  });
+  tombol('btnBanding', 'banding sheet', function () { return { banding: true }; });
+})();
+</script>
+</body>
+</html>
