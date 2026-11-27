@@ -34,7 +34,6 @@ var FORMAT_WAKTU = 'dd/MM/yyyy HH:mm:ss';
 var WARNA_AWAL = '#FCE4D6';   // baris input awal yang selisih (oranye muda)
 var WARNA_REKON = '#E2EFDA';  // baris rekonsiliasi (hijau muda)
 var NOTIF_CACHE_DETIK = 60;
-var MASTER_CACHE_DETIK = 180;     // cache singkat data Master per produk agar simpan tidak selalu membaca sheet Master
 var SHEET_UJI = 'tes_input';        // sheet khusus uji coba admin (semua fitur, tanpa jadwal)
 var TZ_AKSES = 'Asia/Jakarta';     // "hari ini" untuk jadwal input mengikuti WIB
 var MAKS_TANGGAL = 400;            // batas jumlah tanggal per cabang
@@ -74,24 +73,6 @@ function siapkanSheet_(ss, nama) {
   }
   try { cache.put(kunci, '1', 6 * 60 * 60); } catch (e) {}
   return sheet;
-}
-
-// Data produk dari sheet Master (kode, nama, harga), di-cache singkat per produk.
-// Tanpa cache, setiap simpan melakukan TextFinder seluruh kolom A + getValues ke sheet Master.
-function masterProdukSheet_(kode) {
-  var kodeStr = String(kode);
-  var cache = CacheService.getScriptCache();
-  var kunci = 'mp|' + kodeStr;
-  var raw = cache.get(kunci);
-  if (raw) { try { return JSON.parse(raw); } catch (e) {} }
-  var master = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Master');
-  if (!master) return null;
-  var mf = master.getRange('A:A').createTextFinder(kodeStr).matchEntireCell(true).findNext();
-  if (!mf) return null;
-  var m = master.getRange(mf.getRow(), 1, 1, 4).getValues()[0];
-  var out = { kode: String(m[0]).trim(), nama: m[2], harga: m[3] };
-  try { cache.put(kunci, JSON.stringify(out), MASTER_CACHE_DETIK); } catch (e) {}
-  return out;
 }
 
 // Baris "aktif" sebuah produk = baris TERAKHIR yang memuat kode itu (baris di atasnya = riwayat)
@@ -306,30 +287,23 @@ function requireSession_(b) {
   return user;
 }
 
-// ===== SUMBER MASTER PRODUK: SUPABASE (fase 1) =====
-// Master dibaca dari tabel public.products lewat REST Supabase, memakai view read-only
+// ===== SUMBER MASTER PRODUK: SUPABASE (fase 3) =====
+// Master HANYA dibaca dari tabel public.products lewat REST Supabase, memakai view read-only
 // v_pos_catalog (code, name, price, isbn). Sengaja TIDAK pernah memilih kolom attributes:
 // kolom itu berisi ±24 MB untuk 29.400 produk aktif (rata-rata 853 byte/produk).
+// Sheet 'Master' sudah pensiun sebagai arsip: tidak ada lagi jalur baca/tulis produk ke sheet itu.
+// Data cabang (input kasir/verifikator, rekonsiliasi, rekap, centang SnD) TETAP di Google Sheets.
 //
 // Script Properties yang dipakai:
 //   SUPABASE_URL               = https://xxxx.supabase.co   (tanpa /rest/v1)
 //   SUPABASE_SERVICE_ROLE_KEY  = service_role key           (jangan pakai anon key)
-//   SUMBER_MASTER              = 'supabase' untuk memakai tabel; kosong/'sheet' = kembali ke sheet Master
 //   MASTER_CACHE_MENIT         = opsional, umur daftar master di cache (5-360, default 240)
-var SUMBER_MASTER = 'SUMBER_MASTER';
 var SB_URL_PROP = 'SUPABASE_URL';
 var SB_KEY_PROP = 'SUPABASE_SERVICE_ROLE_KEY';
 var SB_BARIS = 1000;                  // batas baris per permintaan PostgREST
 var SB_PRODUK_CACHE_DETIK = 600;      // cache harga per produk saat simpan (10 menit)
 var MASTER_CACHE_MENIT_DEFAULT = 240; // umur daftar master di cache kalau Script Property kosong
 var MASTER_CACHE_BAGIAN = 90000;      // ukuran tiap potongan cache (batas CacheService 100 KB/kunci)
-
-// 'sheet' = perilaku lama, 'supabase' = tabel products. Default 'sheet' supaya deploy tidak
-// mengubah apa pun sebelum Script Property SUMBER_MASTER diisi.
-function sumberMaster_() {
-  var p = String(PropertiesService.getScriptProperties().getProperty(SUMBER_MASTER) || '').trim().toLowerCase();
-  return p === 'supabase' ? 'supabase' : 'sheet';
-}
 
 function sbKonfig_() {
   var props = PropertiesService.getScriptProperties();
@@ -462,7 +436,6 @@ function masterDariSupabase_() {
 }
 
 function master_(user) {
-  if (sumberMaster_() === 'sheet') return masterSheet_(user);
   return masterDariSupabase_();
 }
 
@@ -483,7 +456,6 @@ function sbCariProduk_(kode) {
 }
 
 function masterProduk_(kode) {
-  if (sumberMaster_() === 'sheet') return masterProdukSheet_(kode);
   var kodeStr = String(kode == null ? '' : kode).trim().toUpperCase();
   if (!kodeStr) return null;
   var cache = CacheService.getScriptCache();
@@ -531,9 +503,10 @@ function tambahSudahAda_(ada, kategori) {
            produk: { produk_id: ada.kode, isbn: '', nama_produk: ada.nama, harga: ada.harga } };
 }
 
-// ===== DIAGNOSTIK MASTER (uji sebelum cutover) =====
+// ===== DIAGNOSTIK MASTER (pemantauan setelah fase 3) =====
 // Hanya ADMIN dan hanya BACA: tidak menulis ke sheet maupun ke tabel products. Dipakai untuk
-// memastikan view, izin, jumlah baris, dan waktu muat benar sebelum SUMBER_MASTER diisi 'supabase'.
+// memastikan view, izin, jumlah baris, dan waktu muat benar. Opsi `banding` hanya membandingkan
+// kode dengan sheet Master yang kini menjadi arsip; hasilnya tidak memengaruhi jalur aplikasi.
 function masterCacheHapus_() {
   var cache = CacheService.getScriptCache();
   var meta = null;
@@ -562,14 +535,12 @@ function diagnostikMaster_(sesi, b) {
   if (sesi.role !== 'ADMIN') return { ok: false, error: 'Diagnostik hanya untuk admin.' };
   b = b || {};
   var props = PropertiesService.getScriptProperties();
-  var mentah = String(props.getProperty(SUMBER_MASTER) || '');
   var kunci = String(props.getProperty(SB_KEY_PROP) || props.getProperty('SUPABASE_SERVICE_KEY') || '');
   var url = String(props.getProperty(SB_URL_PROP) || '').trim().replace(/\/+$/, '').replace(/\/rest\/v1$/, '').replace(/\/+$/, '');
 
   var out = {
     ok: true,
-    sumber: sumberMaster_(),
-    sumber_mentah: mentah,
+    sumber: 'supabase',
     cache_menit: Math.round(masterCacheDetik_() / 60),
     url: url || '(belum diisi)',
     kunci_ada: !!kunci,
@@ -646,7 +617,7 @@ function diagnostikMaster_(sesi, b) {
     }
   }
 
-  // Bandingkan kode sheet Master vs katalog (lambat: membaca seluruh sheet dan view).
+  // Bandingkan kode arsip sheet Master vs katalog (lambat: membaca seluruh sheet dan view).
   if (b.banding) {
     try {
       var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Master');
@@ -688,50 +659,11 @@ function diagnostikMaster_(sesi, b) {
 }
 
 // ===== DATA =====
-function masterSheet_(user) {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Master');
-  if (!sheet) return { ok: true, data: [] };
+// Catatan fase 3: data cabang TIDAK dipindahkan ke Supabase. simpan_, rekap_, snd_, notif_,
+// dan rekonsiliasi_ tetap menulis/membaca tab sheet bernama cabang di spreadsheet ini.
 
-  var rows = sheet.getDataRange().getValues();
-  var out = [];
-  for (var i = 1; i < rows.length; i++) {
-    var r = rows[i];
-    if (r[0]) {
-      out.push({
-        produk_id: String(r[0]).trim(),
-        isbn: String(r[1] || '').trim(),
-        nama_produk: r[2],
-        harga: r[3]
-      });
-    }
-  }
-  return { ok: true, data: out };
-}
-
-// ===== TAMBAH PRODUK MANUAL (produk tidak ada di Master) =====
-// Menulis satu baris baru di akhir sheet Master: produk_id | isbn (kosong) | nama_produk | harga.
-// Kolom tambahan di sebelah kanan (dibuat otomatis jika belum ada): kategori, ditambah_oleh, waktu_ditambah.
+// ===== TAMBAH PRODUK MANUAL (produk baru selalu masuk tabel products) =====
 var KATEGORI_VALID = ['KANISIUS', 'NON_KANISIUS', 'EKSTERNAL'];
-
-function kolomMaster_(sheet, nama) {
-  var lastCol = Math.max(sheet.getLastColumn(), 4);
-  var head = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
-  for (var i = 4; i < head.length; i++) {
-    if (String(head[i]).trim().toLowerCase() === nama) return i + 1;
-  }
-  var col = lastCol + 1;
-  sheet.getRange(1, col).setValue(nama);
-  return col;
-}
-
-function cariDiMaster_(master, kode) {
-  var kolom = ['A:A', 'B:B'];                                  // produk_id atau ISBN
-  for (var i = 0; i < kolom.length; i++) {
-    var f = master.getRange(kolom[i]).createTextFinder(kode).matchEntireCell(true).findNext();
-    if (f) return f.getRow();
-  }
-  return 0;
-}
 
 function tambahProduk_(user, b) {
   if (user.role !== 'KASIR' && user.role !== 'VERIFIKATOR')
@@ -750,38 +682,9 @@ function tambahProduk_(user, b) {
     return { ok: false, error: 'Harga harus berupa angka bulat (Rupiah), 0 sampai 1.000.000.000.' };
   if (KATEGORI_VALID.indexOf(kategori) < 0) return { ok: false, error: 'Pilih kategori produk.' };
 
-  // Sumber Supabase tidak butuh kunci: keunikan kode dijaga constraint products_code_key
-  if (sumberMaster_() !== 'sheet') return tambahProdukSupabase_(kode, nama, harga, kategori);
-
-  var lock = LockService.getScriptLock();
-  lock.waitLock(20000);
-  try {
-    var master = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Master');
-    if (!master) return { ok: false, error: 'Sheet Master tidak ditemukan.' };
-
-    // Sudah ada (mis. baru ditambahkan perangkat lain): jangan duplikat, pakai data yang ada
-    var ada = cariDiMaster_(master, kode);
-    if (ada) {
-      var m = master.getRange(ada, 1, 1, 4).getValues()[0];
-      return { ok: true, sudah_ada: true, kategori: kategori,
-               produk: { produk_id: String(m[0]).trim(), isbn: String(m[1] || '').trim(), nama_produk: m[2], harga: m[3] } };
-    }
-
-    var kolKat = kolomMaster_(master, 'kategori');
-    var kolOleh = kolomMaster_(master, 'ditambah_oleh');
-    var kolWkt = kolomMaster_(master, 'waktu_ditambah');
-    var baris = master.getLastRow() + 1;
-    master.getRange(baris, 1).setNumberFormat('@');           // kode sebagai teks (angka 0 di depan tidak hilang)
-    master.getRange(baris, 1, 1, 4).setValues([[kode, '', nama, harga]]);
-    master.getRange(baris, kolKat).setValue(kategori);
-    master.getRange(baris, kolOleh).setValue(user.username + ' / ' + user.cabang);
-    master.getRange(baris, kolWkt).setValue(new Date());
-    master.getRange(baris, kolWkt).setNumberFormat(FORMAT_WAKTU);
-    return { ok: true, sudah_ada: false, kategori: kategori,
-             produk: { produk_id: kode, isbn: '', nama_produk: nama, harga: harga } };
-  } finally {
-    lock.releaseLock();
-  }
+  // Tidak butuh LockService: keunikan kode dijaga constraint products_code_key.
+  // Balapan antar perangkat ditangani di tambahProdukSupabase_ (409/23505 -> baca ulang).
+  return tambahProdukSupabase_(kode, nama, harga, kategori);
 }
 
 function simpan_(user, b) {

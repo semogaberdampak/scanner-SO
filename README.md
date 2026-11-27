@@ -3,7 +3,8 @@
 Aplikasi scan barcode dan input stok per cabang, dengan tiga peran: **Kasir**, **Verifikator**, dan **Admin**.
 
 - **Frontend**: folder `public/` — HTML/JS statis, di-host di **Netlify**
-- **Backend**: folder `apps-script/` — **Google Apps Script** sebagai API JSON, data tersimpan di Google Sheets
+- **Backend**: folder `apps-script/` — **Google Apps Script** sebagai API JSON. Master produk ada di **Supabase**;
+  data input dan laporan tiap cabang tetap tersimpan di **Google Sheets**
 
 ```
 public/                 -> di-deploy ke Netlify (output directory)
@@ -26,7 +27,8 @@ File pengembangan berikut **bukan bagian aplikasi** dan tidak perlu di-deploy:
 
 ## 1. Pasang backend (Apps Script)
 
-1. Buka Google Spreadsheet yang berisi sheet `Master` dengan kolom A–D: `produk_id`, `isbn`, `nama_produk`, `harga`.
+1. Buka Google Spreadsheet yang akan menyimpan data cabang (sheet `Master` lama boleh dibiarkan sebagai arsip;
+   sejak fase 3 sheet itu tidak dibaca/ditulis lagi oleh aplikasi).
 2. **Extensions → Apps Script**. Hapus isi lama, tempel isi `apps-script/Code.gs`, simpan.
 3. **Project Settings → Script Properties → Add** (WAJIB, ketiganya):
 
@@ -95,7 +97,7 @@ Setiap `git push` ke `main` otomatis men-deploy ulang.
 
 - Login memilih **cabang** (atau **Super User (Admin)**) lalu **peran** Kasir / Verifikator, dan memasukkan PIN peran tersebut.
 - Sesi berlaku **6 jam sejak aktivitas terakhir** (diperpanjang setiap permintaan ke server), lalu diminta login lagi.
-- Cabang, role, nama, dan harga ditentukan **server** dari sesi dan sheet `Master`, bukan dari browser.
+- Cabang, role, nama, dan harga ditentukan **server** dari sesi dan tabel `products` (Supabase), bukan dari browser.
 - Salah PIN ditunda ±0,8 detik sebelum dijawab.
 - **Menambah cabang**: ubah `CABANG_VALID` di `Code.gs`, lalu tambahkan `<option>` di **dua** tempat pada `index.html`
   (daftar cabang di form login dan daftar sheet di panel unduh rekap admin).
@@ -150,10 +152,10 @@ Setiap `git push` ke `main` otomatis men-deploy ulang.
 
 ## Sumber data Master produk (Supabase)
 
-Sejak fase 1, sheet `Master` **bukan lagi** sumber produk. Master dibaca dari tabel `public.products`
-(Supabase) yang dipakai bersama dua aplikasi lain, lewat view read-only `public.v_pos_catalog`
-(SQL: `supabase/v_pos_catalog.sql`). Perubahan dan penambahan produk dilakukan **hanya di Supabase**;
-sheet `Master` dibekukan sebagai arsip.
+Sejak fase 3, **satu-satunya** sumber produk adalah tabel `public.products` (Supabase) yang dipakai
+bersama dua aplikasi lain, lewat view read-only `public.v_pos_catalog` (SQL: `supabase/v_pos_catalog.sql`).
+Sheet `Master` **tidak lagi dibaca atau ditulis**: isinya hanya arsip. Perubahan dan penambahan produk
+dilakukan hanya di Supabase.
 
 - `master` → GAS membaca `v_pos_catalog` (`code`, `name`, `price`, `isbn`), 1.000 baris per permintaan,
 lalu menyimpannya di CacheService (JSON → gzip → base64, potongan 90 KB). Satu muat penuh ±2,5 MB
@@ -163,6 +165,8 @@ Produk nonaktif (`is_active = false`) ditolak dengan pesan jelas.
 - `tambah_produk` → INSERT ke `products` (`code`, `name`, `price`, `is_active = true`); `attributes`
 dibiarkan `'[]'` sehingga tidak menimpa data dua aplikasi lain. Kode yang sudah ada tidak diduplikasi;
 balapan antar perangkat ditangani unique `products_code_key`.
+- Tidak ada lagi Script Property `SUMBER_MASTER` dan tidak ada rollback master ke sheet. Kode lama
+`masterSheet_` / `masterProdukSheet_` sudah dihapus, jadi tidak mungkin lagi diam-diam membaca sheet.
 
 Script Properties tambahan:
 
@@ -170,24 +174,22 @@ Script Properties tambahan:
 |---|---|
 | `SUPABASE_URL` | `https://xxxx.supabase.co` (tanpa `/rest/v1`) |
 | `SUPABASE_SERVICE_ROLE_KEY` | service_role key (bukan anon key) |
-| `SUMBER_MASTER` | `supabase` untuk memakai tabel; kosong / `sheet` = kembali ke sheet `Master` |
 | `MASTER_CACHE_MENIT` | opsional 5–360, umur daftar master di cache (bawaan 240) |
 
-Urutan cutover: jalankan `supabase/v_pos_catalog.sql` → isi `SUPABASE_URL` dan
-`SUPABASE_SERVICE_ROLE_KEY` → deploy versi baru (flag masih `sheet`, perilaku belum berubah) →
-uji `master` / `simpan` / `tambah_produk` → baru isi `SUMBER_MASTER = supabase`.
+Deploy fase 3: jalankan `supabase/v_pos_catalog.sql` (sekali) → isi `SUPABASE_URL` dan
+`SUPABASE_SERVICE_ROLE_KEY` → deploy versi baru `Code.gs`. Setelah itu master produk langsung
+dilayani Supabase; properti `SUMBER_MASTER` (bila masih ada) diabaikan dan boleh dihapus.
 
-Uji sebelum cutover:
+Uji dan pantau:
 
-- Deploy `Code.gs` lebih dulu, lalu pakai aksi `diagnostik_master` (khusus admin, **hanya baca**).
-Aksi ini melaporkan sumber yang aktif, URL dan peran kunci (`service_role`), jumlah baris view,
-waktu tanggap, umur cache, dan opsional: hasil cari satu kode serta selisih kode sheet `Master`
-vs katalog. Tidak menulis ke sheet maupun ke tabel.
+- Aksi `diagnostik_master` (khusus admin, **hanya baca**) melaporkan URL dan peran kunci
+(`service_role`), jumlah baris view, waktu tanggap, umur cache, dan opsional hasil cari satu kode.
+Opsi `banding` membandingkan kode dengan sheet `Master` **arsip**; berguna untuk audit terakhir,
+tapi hasilnya tidak memengaruhi aplikasi. Tidak menulis ke sheet maupun ke tabel.
 - Buka `tools/uji-supabase.html` di browser (file bantu lokal, tidak ikut di-deploy), isi Web app URL
 dan PIN Admin, lalu tekan tombol 1–4. Tombol 2 mengosongkan cache dulu supaya waktu muat penuh terukur.
-- Jalur tulis (`simpan`, `tambah_produk`) diuji dengan mengubah `SUMBER_MASTER` menjadi `supabase`,
-mencoba satu simpan dan satu tambah produk dari HP, lalu mengembalikannya ke `sheet`. Pergantian
-Script Property langsung berlaku tanpa deploy ulang, jadi rollback hanya butuh beberapa detik.
+- Setelah deploy, lakukan satu `simpan` dan satu `tambah_produk` dari HP, lalu pastikan baris masuk ke
+tab sheet cabang dan produk baru muncul di `products`.
 
 Catatan:
 
@@ -195,8 +197,8 @@ Catatan:
 Naikkan `MASTER_CACHE_MENIT` bila mendekati batas, turunkan bila perubahan harga harus cepat terlihat.
 Umur cache hanya memengaruhi **tampilan**; harga yang dicatat saat simpan selalu dibaca ulang dari tabel.
 - Jangan memilih kolom `attributes` dari `products`: ±24 MB untuk 29.400 produk aktif.
-- Rollback: kosongkan atau isi `sheet` pada `SUMBER_MASTER`. Produk yang sudah masuk Supabase tidak
-otomatis muncul di sheet `Master`; tambahkan manual bila perlu.
+- Sheet `Master` tidak perlu dihapus; simpan sebagai arsip (sebaiknya dijadikan read-only) dan jangan
+diisi lagi karena perubahan di sana tidak akan terbaca aplikasi.
 
 ## Cache produk di HP (IndexedDB)
 
@@ -223,6 +225,24 @@ perubahan harga harus lebih cepat terlihat, besarkan bila kuota lebih penting. H
 
 `index.html` dan `public/index.html` adalah salinan identik — ubah keduanya bersamaan.
 
+## Data cabang & laporan tetap di Google Sheets
+
+Fase 3 hanya memindahkan **master produk**. Data operasional tiap cabang tetap ditulis dan dibaca
+dari Google Spreadsheet yang sama seperti sebelumnya:
+
+- `simpan` menulis qty + timestamp Kasir/Verifikator ke tab bernama cabang (`kranggan`, `katedral`,
+  `santamaria`, `athanasius`, `antonius`, `paulus`; admin memakai `tes_input`). Satu tab per cabang,
+  dalam satu spreadsheet. Tidak ada data cabang yang dikirim ke Supabase.
+- `rekonsiliasi` menyisipkan baris `REKONSILIASI` di tab cabang; `notif`, `rekap`, dan `snd` membaca
+  tab cabang yang sama. `snd_centang` tetap satu tab terpisah berisi kolom `cabang`.
+- **Ekspor rekap** (tombol unduh) memanggil `rekap`, lalu membuat file `.xlsx` di HP dari data tab
+  cabang. File itu tidak ditulis ke Google Drive; sumber laporannya tetap sheet cabang.
+- Admin dapat membaca tab cabang mana pun lewat Ekspor Rekap, tetapi tidak pernah menulis ke tab
+  cabang (semua aksi admin memakai `tes_input`).
+
+Jadi tidak perlu memindahkan atau menyalin laporan: selama `Code.gs` versi fase 3 dipakai, tab
+cabang dan `snd_centang` bekerja persis seperti sebelumnya. Yang berubah hanya asal daftar produk.
+
 ## Tambah produk manual (produk tidak ada di database)
 
 - Jika scan atau pencarian ketik tidak menemukan produk, langsung muncul **pop-up "Produk Tidak Ditemukan"** di tengah
@@ -230,19 +250,16 @@ perubahan harga harus lebih cepat terlihat, besarkan bila kuota lebih penting. H
   ±4 detik agar pop-up tidak muncul berulang. Formulirnya berisi **Kode produk** (kode yang dicari terisi otomatis), **Nama produk**,
   **Harga**, dan dropdown **Kategori** (Buku Kanisius, Buku Non Kanisius, Eksternal; kode alfanumerik 10 karakter
   otomatis Eksternal).
-- Saat **Simpan**, server menulis satu baris baru di akhir sheet **Master**: `produk_id`, `isbn` (kosong), `nama_produk`,
-  `harga`. Tiga kolom tambahan dibuat otomatis di sebelah kanan jika belum ada: `kategori`, `ditambah_oleh`
-  (pengguna / cabang), `waktu_ditambah`. Produk lama di Master tidak diubah.
+- Saat **Simpan**, server melakukan INSERT ke tabel `products` (Supabase): `code`, `name`, `price`,
+  `is_active = true`. Kolom `attributes` dibiarkan `'[]'` agar data dua aplikasi lain tidak tertimpa.
+  Sheet `Master` tidak lagi disentuh.
 - Validasi (server): kode 3-30 huruf/angka tanpa spasi atau tanda baca (disimpan huruf besar), nama 2-120 karakter, harga
-  bilangan bulat 0 sampai 1.000.000.000, kategori wajib. Kode yang sudah ada di Master (kolom `produk_id` atau `isbn`)
-  tidak diduplikasi; data yang ada dipakai.
+  bilangan bulat 0 sampai 1.000.000.000, kategori wajib. Harga **wajib ≥ 1 Rupiah** untuk produk aktif
+  (constraint `products_active_price_chk`). Kode yang sudah ada tidak diduplikasi; data yang ada dipakai.
 - Setelah tersimpan, produk langsung bisa dicari dan di-scan, lalu modal input jumlah terbuka dengan kategori sudah terpilih;
-  kategori itu ikut tercatat di sheet cabang saat jumlah disimpan.
+  kategori itu ikut tercatat di kolom `kategori` tab sheet cabang saat jumlah disimpan.
 - Hanya Kasir dan Verifikator (admin lewat peran uji), mengikuti jadwal input cabang. Perlu internet (tidak masuk antrean offline).
-  Baris yang ditambah admin tercatat `admin / tes_input` di kolom `ditambah_oleh`, sehingga mudah disaring dan dihapus.
-- Saat `SUMBER_MASTER = supabase`, produk baru masuk ke tabel `products` (bukan sheet `Master`), harga
-  **wajib ≥ 1 Rupiah** (constraint `products_active_price_chk`), dan kategori tetap hanya dicatat di
-  kolom `kategori` sheet cabang.
+  Pelaku penambahan tidak dicatat di tabel karena skema `products` dipakai bersama dan tidak boleh diubah.
 
 ## Modal input produk
 
@@ -301,6 +318,7 @@ perubahan harga harus lebih cepat terlihat, besarkan bila kuota lebih penting. H
 - Nama file: `Rekap_Perbandingan_<SHEET>_<tanggal>.xlsx`, dengan akhiran `_<dari>_sd_<sampai>`, `_sejak_<dari>`,
   atau `_sampai_<sampai>` sesuai filter.
 - Pustaka `exceljs` dimuat hanya saat tombol Ekspor dipakai.
+- Ekspor hanya membaca tab sheet cabang; tidak ada laporan yang dipindahkan ke Supabase atau ditulis ke Drive.
 
 ## Warna
 
