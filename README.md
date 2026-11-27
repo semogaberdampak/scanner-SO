@@ -179,13 +179,20 @@ Script Properties tambahan:
 
 | Nama | Isi |
 |---|---|
-| `SUPABASE_URL` | `https://xxxx.supabase.co` (tanpa `/rest/v1`) |
+| `SUPABASE_URL` | `https://xxxx.supabase.co` — Project URL (Project Settings → API); akhiran `/rest/v1` dibuang otomatis |
 | `SUPABASE_SERVICE_ROLE_KEY` | service_role key (bukan anon key) |
 | `MASTER_CACHE_MENIT` | opsional 5–360, umur daftar master di cache (bawaan 240) |
 
 Deploy fase 3: jalankan `supabase/v_pos_catalog.sql` (sekali) → isi `SUPABASE_URL` dan
 `SUPABASE_SERVICE_ROLE_KEY` → deploy versi baru `Code.gs`. Setelah itu master produk langsung
 dilayani Supabase; properti `SUMBER_MASTER` (bila masih ada) diabaikan dan boleh dihapus.
+
+Bila status aplikasi menulis `Gagal memuat data master: SUPABASE_URL ...`, penyebabnya **isi properti**
+itu, bukan data produk — cache HP tidak perlu dibersihkan. Nilai yang diterima: `https://xxxx.supabase.co`,
+dengan/tanpa akhiran `/rest/v1`, dengan/tanpa tanda kutip, alamat dasbor
+`https://supabase.com/dashboard/project/xxxx`, atau project ref saja. Pesan
+`SUPABASE_URL tidak dikenali: "..."` menampilkan nilai yang sedang terpasang, jadi bisa langsung dikoreksi.
+Jangan pakai URL dasbor `https://supabase.com` tanpa bagian `/project/...` dan jangan pakai anon key.
 
 Uji dan pantau:
 
